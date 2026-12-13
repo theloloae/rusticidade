@@ -1,0 +1,9 @@
+project_id = "rusticidade"
+
+# criar-pagamento confere o login do hóspede por conta própria (auth.getUser).
+[functions.criar-pagamento]
+verify_jwt = false
+
+# O Mercado Pago não envia login; a proteção é a assinatura x-signature.
+[functions.webhook-pagamento]
+verify_jwt = false
