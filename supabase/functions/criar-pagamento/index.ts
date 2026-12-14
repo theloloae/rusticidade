@@ -47,6 +47,7 @@ Deno.serve(async (req) => {
     const { data: perfil } = await db
       .from("profiles").select("nome_completo, email, cpf").eq("id", user.id).single();
     if (!perfil) return json({ erro: "Perfil não encontrado." }, 400);
+    if (!perfil.cpf) return json({ erro: "Cadastre seu CPF no perfil antes de pagar." }, 400);
     const [primeiro, ...resto] = perfil.nome_completo.trim().split(/\s+/);
 
     // 3) Monta a cobrança

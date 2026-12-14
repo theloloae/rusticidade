@@ -8,14 +8,18 @@ Plataforma online do hostel da família: site público com busca de quartos por 
 
 ### 1. Banco de dados
 No Supabase, abra **SQL Editor**, cole o conteúdo de `supabase/schema.sql` e execute.
-Depois cadastre quem da família será administrador (um comando por pessoa, no mesmo SQL Editor):
+Depois cadastre o primeiro administrador (e-mail autorizado + código de acesso). **Não salve o código nem a senha em arquivos do repositório** (ele é público):
 
 ```sql
-insert into public.admin_autorizacoes (cpf, nome, codigo_hash)
-values ('00000000000', 'Nome da pessoa', crypt('UM-CODIGO-SECRETO', gen_salt('bf')));
+insert into public.admin_autorizacoes (email, nome) values ('seu-email@exemplo.com', 'Seu nome');
+insert into public.admin_config (id, codigo_hash) values (1, crypt('SEU-CODIGO', gen_salt('bf')))
+  on conflict (id) do update set codigo_hash = excluded.codigo_hash;
 ```
 
-Em **Authentication > Providers > Email**, decida se quer exigir confirmação de e-mail (mais seguro) ou não (mais simples).
+Opcional, para ver o site com quartos de exemplo: rode também `supabase/seed-demo.sql`.
+
+Em **Authentication > URL Configuration**, coloque o endereço do site em *Site URL* e adicione `/redefinir-senha` e `/admin/entrar` em *Redirect URLs* (usados na recuperação de senha e confirmação de e-mail).
+Em **Authentication > Providers > Email**, decida se quer exigir confirmação de e-mail (mais seguro) ou não (mais simples). Mantenha ligada.
 
 ### 2. Pagamentos (Mercado Pago)
 1. Crie uma aplicação em mercadopago.com.br/developers e copie a **Public Key** e o **Access Token**.
@@ -40,8 +44,9 @@ Em **Settings > Environment Variables** do projeto na Vercel, cadastre (são cha
 Faça um novo deploy depois de salvar as variáveis.
 
 ### 4. Primeiro acesso do administrador
-Abra `/admin/entrar`, escolha **Criar conta de administrador** e informe e-mail, senha, o CPF cadastrado no passo 1 e o código secreto.
-No painel: cadastre os quartos (aba **Quartos**) e edite fotos, frases e WhatsApp (aba **Site**).
+1. Abra `/admin/entrar` > **Criar conta** com o e-mail autorizado no passo 1 (confirme o e-mail, se pedido).
+2. Entre com e-mail e senha e digite o **código de acesso**.
+3. No painel: **Quartos e preços** (cadastrar, fotos, subir/baixar preços), **Calendário**, **Hospedagens**, **Site** e **Contas e código** (trocar o código quando quiser, autorizar outros administradores, trocar a própria senha).
 
 ## Rodar no computador
 ```bash

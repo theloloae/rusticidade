@@ -19,23 +19,48 @@ create table if not exists public.profiles (
   nome_completo text not null,
   email         text not null,
   whatsapp      text,
-  cpf           text not null unique check (cpf ~ '^[0-9]{11}$'),
+  cpf           text unique check (cpf is null or cpf ~ '^[0-9]{11}$'),  -- obrigatório só para quem vai pagar
   role          text not null default 'user' check (role in ('user', 'admin')),
   criado_em     timestamptz not null default now()
 );
 
--- 1.2 Autorizações administrativas (CPFs da família + código secreto)
---     O código nunca é guardado em texto puro, só o hash (bcrypt).
+-- Migração de versões anteriores: CPF deixou de ser obrigatório no perfil
+alter table public.profiles alter column cpf drop not null;
+alter table public.profiles drop constraint if exists profiles_cpf_check;
+alter table public.profiles add constraint profiles_cpf_check check (cpf is null or cpf ~ '^[0-9]{11}$');
+
+-- 1.2 Administração
+--     * admin_autorizacoes: e-mails que podem ser administradores (o admin gerencia pelo painel)
+--     * admin_config:       o código de acesso (UM só, trocável pelo painel). Só existe como hash (bcrypt).
+--     * admin_sessoes:      em cada login, o admin precisa digitar o código; isso vale por 12h naquela sessão.
+--     * admin_tentativas:   limite de 5 códigos errados a cada 15 minutos.
 create table if not exists public.admin_autorizacoes (
-  id          uuid primary key default gen_random_uuid(),
-  cpf         text not null unique check (cpf ~ '^[0-9]{11}$'),
-  nome        text,
-  codigo_hash text not null,
-  ativo       boolean not null default true,
-  criado_em   timestamptz not null default now()
+  id        uuid primary key default gen_random_uuid(),
+  email     text not null,
+  nome      text,
+  ativo     boolean not null default true,
+  criado_em timestamptz not null default now()
+);
+-- (migração das versões antigas, que usavam CPF + código por pessoa)
+alter table public.admin_autorizacoes add column if not exists email text;
+alter table public.admin_autorizacoes drop column if exists cpf;
+alter table public.admin_autorizacoes drop column if exists codigo_hash;
+delete from public.admin_autorizacoes where email is null;
+alter table public.admin_autorizacoes alter column email set not null;
+create unique index if not exists admin_autorizacoes_email_uq on public.admin_autorizacoes (lower(email));
+
+create table if not exists public.admin_config (
+  id          int primary key default 1 check (id = 1),
+  codigo_hash text not null
 );
 
--- Controle de tentativas erradas do código (limite: 5 a cada 15 minutos)
+create table if not exists public.admin_sessoes (
+  usuario_id uuid not null,
+  sessao     text not null,
+  valido_ate timestamptz not null,
+  primary key (usuario_id, sessao)
+);
+
 create table if not exists public.admin_tentativas (
   id         bigint generated always as identity primary key,
   usuario_id uuid not null,
@@ -54,6 +79,8 @@ create table if not exists public.quartos (
   ativo      boolean not null default true,
   criado_em  timestamptz not null default now()
 );
+
+alter table public.quartos add column if not exists comodidades text[] not null default '{}';
 
 -- 1.4 Reservas
 create table if not exists public.reservas (
@@ -107,7 +134,7 @@ begin
     coalesce(nullif(trim(new.raw_user_meta_data->>'nome_completo'), ''), 'Hóspede'),
     new.email,
     regexp_replace(coalesce(new.raw_user_meta_data->>'whatsapp', ''), '\D', '', 'g'),
-    regexp_replace(coalesce(new.raw_user_meta_data->>'cpf', ''), '\D', '', 'g')
+    nullif(regexp_replace(coalesce(new.raw_user_meta_data->>'cpf', ''), '\D', '', 'g'), '')
   );
   return new;
 end $$;
@@ -134,53 +161,97 @@ drop trigger if exists proteger_profile_trg on public.profiles;
 create trigger proteger_profile_trg
   before update on public.profiles for each row execute function public.proteger_profile();
 
--- É administrador? (papel admin E CPF ainda ativo na lista de autorizações)
-create or replace function public.eh_admin()
+drop function if exists public.ativar_admin(text, text);   -- versão antiga (CPF + código)
+
+-- O e-mail de quem está logado (vem do token, não pode ser alterado pelo usuário) está na lista de admins?
+create or replace function public.admin_autorizado()
 returns boolean language sql stable security definer set search_path = public as $$
-  select exists (
-    select 1
-    from public.profiles p
-    join public.admin_autorizacoes a on a.cpf = p.cpf and a.ativo
-    where p.id = auth.uid() and p.role = 'admin'
+  select auth.uid() is not null and exists (
+    select 1 from admin_autorizacoes a
+    where a.ativo and lower(a.email) = lower(coalesce(auth.jwt() ->> 'email', ''))
   );
 $$;
 
--- Valida CPF + código secreto e, se estiver tudo certo, torna a conta administradora.
-create or replace function public.ativar_admin(p_cpf text, p_codigo text)
+-- É administrador DE VERDADE? E-mail autorizado + código já confirmado neste login (nas últimas 12h).
+-- Todas as regras de segurança do painel usam esta função.
+create or replace function public.eh_admin()
+returns boolean language sql stable security definer set search_path = public as $$
+  select public.admin_autorizado() and exists (
+    select 1 from admin_sessoes s
+    where s.usuario_id = auth.uid()
+      and s.sessao = coalesce(auth.jwt() ->> 'session_id', auth.uid()::text)
+      and s.valido_ate > now()
+  );
+$$;
+
+-- Confere o código de acesso. Se estiver certo (e o e-mail autorizado), libera o painel neste login.
+create or replace function public.ativar_admin(p_codigo text)
 returns boolean language plpgsql security definer set search_path = public, extensions as $$
 declare
-  v_cpf text := regexp_replace(coalesce(p_cpf, ''), '\D', '', 'g');
-  v_ok  boolean;
+  v_hash   text;
+  v_sessao text := coalesce(auth.jwt() ->> 'session_id', auth.uid()::text);
 begin
   if auth.uid() is null then
     raise exception 'Faça login primeiro.';
   end if;
-
   if (select count(*) from admin_tentativas
        where usuario_id = auth.uid() and em > now() - interval '15 minutes') >= 5 then
     raise exception 'Muitas tentativas. Aguarde 15 minutos.';
   end if;
 
-  select exists (
-    select 1
-    from admin_autorizacoes a
-    join profiles p on p.cpf = a.cpf
-    where p.id = auth.uid()
-      and a.cpf = v_cpf
-      and a.ativo
-      and a.codigo_hash = crypt(coalesce(p_codigo, ''), a.codigo_hash)
-  ) into v_ok;
+  select codigo_hash into v_hash from admin_config where id = 1;
+  if v_hash is null then
+    raise exception 'O código de acesso ainda não foi configurado no banco.';
+  end if;
 
-  if not v_ok then
+  if not admin_autorizado() or v_hash <> crypt(coalesce(p_codigo, ''), v_hash) then
     insert into admin_tentativas (usuario_id) values (auth.uid());
     return false;
   end if;
 
   delete from admin_tentativas where usuario_id = auth.uid();
+  delete from admin_sessoes where valido_ate < now();
+  insert into admin_sessoes (usuario_id, sessao, valido_ate)
+  values (auth.uid(), v_sessao, now() + interval '12 hours')
+  on conflict (usuario_id, sessao) do update set valido_ate = excluded.valido_ate;
+
   perform set_config('app.permitir_role', '1', true);
   update profiles set role = 'admin' where id = auth.uid();
   return true;
 end $$;
+
+-- O admin troca o código quando quiser. Todos os outros admins precisam digitar o novo código de novo.
+create or replace function public.alterar_codigo_admin(p_novo text)
+returns void language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if not eh_admin() then
+    raise exception 'Apenas administradores.';
+  end if;
+  if length(coalesce(p_novo, '')) < 6 then
+    raise exception 'O código precisa ter pelo menos 6 caracteres.';
+  end if;
+  insert into admin_config (id, codigo_hash) values (1, crypt(p_novo, gen_salt('bf')))
+  on conflict (id) do update set codigo_hash = excluded.codigo_hash;
+  delete from admin_sessoes
+   where not (usuario_id = auth.uid() and sessao = coalesce(auth.jwt() ->> 'session_id', auth.uid()::text));
+end $$;
+
+-- Nunca deixa a lista sem nenhum administrador ativo (evita se trancar para fora).
+create or replace function public.garantir_admin_restante()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if old.ativo and (tg_op = 'DELETE' or not new.ativo)
+     and not exists (select 1 from admin_autorizacoes where ativo and id <> old.id) then
+    raise exception 'É preciso manter pelo menos um administrador ativo.';
+  end if;
+  if tg_op = 'DELETE' then return old; end if;
+  return new;
+end $$;
+
+drop trigger if exists garantir_admin_restante_trg on public.admin_autorizacoes;
+create trigger garantir_admin_restante_trg
+  before update or delete on public.admin_autorizacoes
+  for each row execute function public.garantir_admin_restante();
 
 -- Interna: o quarto está livre no período? (confirmadas, bloqueios e pendentes dentro do prazo ocupam)
 create or replace function public.quarto_livre(p_quarto uuid, p_in date, p_out date)
@@ -336,12 +407,17 @@ grant  execute on function public.quartos_disponiveis(date, date, int)    to ano
 revoke execute on function public.datas_ocupadas(uuid)                    from public;
 grant  execute on function public.datas_ocupadas(uuid)                    to anon, authenticated;
 
-revoke execute on function public.ativar_admin(text, text)                from public, anon;
+revoke execute on function public.ativar_admin(text)                       from public, anon;
+revoke execute on function public.alterar_codigo_admin(text)              from public, anon;
+revoke execute on function public.admin_autorizado()                      from public, anon;
+revoke execute on function public.garantir_admin_restante()               from public, anon, authenticated;
 revoke execute on function public.criar_reserva(uuid, date, date, int)    from public, anon;
 revoke execute on function public.cancelar_minha_reserva(uuid)            from public, anon;
 revoke execute on function public.bloquear_datas(uuid, date, date, text, int, numeric) from public, anon;
 revoke execute on function public.limpar_pendentes_expiradas()            from public, anon;
-grant  execute on function public.ativar_admin(text, text)                to authenticated;
+grant  execute on function public.ativar_admin(text)                       to authenticated;
+grant  execute on function public.alterar_codigo_admin(text)              to authenticated;
+grant  execute on function public.admin_autorizado()                      to authenticated;
 grant  execute on function public.criar_reserva(uuid, date, date, int)    to authenticated;
 grant  execute on function public.cancelar_minha_reserva(uuid)            to authenticated;
 grant  execute on function public.bloquear_datas(uuid, date, date, text, int, numeric) to authenticated;
@@ -353,13 +429,21 @@ grant  execute on function public.limpar_pendentes_expiradas()            to aut
 alter table public.profiles           enable row level security;
 alter table public.admin_autorizacoes enable row level security;
 alter table public.admin_tentativas   enable row level security;
+alter table public.admin_config       enable row level security;
+alter table public.admin_sessoes      enable row level security;
 alter table public.quartos            enable row level security;
 alter table public.reservas           enable row level security;
 alter table public.configuracoes_site enable row level security;
 
--- Tabelas de autorização: nenhuma policy = ninguém acessa pela API (só funções do banco)
-revoke all on public.admin_autorizacoes from anon, authenticated;
-revoke all on public.admin_tentativas   from anon, authenticated;
+-- Segredos do painel (código, sessões, tentativas): sem policy e sem permissão = só as funções do banco acessam
+revoke all on public.admin_config, public.admin_sessoes, public.admin_tentativas from anon, authenticated;
+
+-- Lista de e-mails de administradores: só administrador (com código confirmado) vê e altera
+revoke all on public.admin_autorizacoes from anon;
+grant select, insert, update, delete on public.admin_autorizacoes to authenticated;
+drop policy if exists admin_aut_admin on public.admin_autorizacoes;
+create policy admin_aut_admin on public.admin_autorizacoes for all to authenticated
+  using (public.eh_admin()) with check (public.eh_admin());
 
 -- profiles
 drop policy if exists profiles_select on public.profiles;
@@ -413,10 +497,15 @@ create policy fotos_admin_delete on storage.objects for delete to authenticated
   using (bucket_id = 'hostel-fotos' and public.eh_admin());
 
 -- ---------------------------------------------------------------------
--- 6. CADASTRE A FAMÍLIA (rode UMA vez por pessoa, trocando CPF, nome e código)
+-- 6. PRIMEIRO ADMINISTRADOR E CÓDIGO (rode UMA vez, no SQL Editor, trocando os valores).
+--    Não coloque o código de verdade neste arquivo: o repositório é público.
 -- ---------------------------------------------------------------------
--- insert into public.admin_autorizacoes (cpf, nome, codigo_hash)
--- values ('00000000000', 'Nome da pessoa', crypt('TROQUE-ESTE-CODIGO', gen_salt('bf')));
+-- insert into public.admin_autorizacoes (email, nome) values ('seu-email@exemplo.com', 'Seu nome');
+-- insert into public.admin_config (id, codigo_hash) values (1, crypt('SEU-CODIGO', gen_salt('bf')))
+--   on conflict (id) do update set codigo_hash = excluded.codigo_hash;
+--
+-- Depois: crie a conta em /admin/entrar com esse e-mail e, a cada login, digite o código.
+-- Dentro do painel (aba Contas) você troca o código e adiciona outros administradores.
 
 -- ---------------------------------------------------------------------
 -- 7. (Opcional) limpeza automática a cada 5 minutos, se pg_cron estiver ativo:
