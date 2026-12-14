@@ -43,7 +43,10 @@ export default function AdminEntrar() {
         if (!data.session) return setMsg('Conta criada! Confirme pelo link enviado ao seu e-mail e depois volte aqui para entrar.')
       } else {
         const { error } = await supabase.auth.signInWithPassword({ email: f.email.trim().toLowerCase(), password: f.senha })
-        if (error) throw new Error('E-mail ou senha incorretos.')
+        if (error) {
+          if (/not confirmed/i.test(error.message)) throw new Error('Seu e-mail ainda não foi confirmado. Abra o e-mail enviado pelo Supabase (veja o spam) e clique no link.')
+          throw new Error('E-mail ou senha incorretos.')
+        }
       }
       await recarregar()
     } catch (err) {
